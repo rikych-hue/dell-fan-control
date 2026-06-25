@@ -1,0 +1,81 @@
+#!/bin/bash
+# Fan control daemon for Dell Precision laptops on Linux
+# Monitors CPU (coretemp) and GPU (NVIDIA) temperatures and adjusts
+# fan speed using the dell_smm_hwmon kernel driver.
+#
+# Discovered fan levels on Precision 7730 (Xeon E-2186M + Quadro P5200):
+#   PWM 128 → ~1980 RPM  (quiet, idle)
+#   PWM 192 → ~2300 RPM  (intermediate, light load)
+#   PWM 255 → ~3700 RPM  (active cooling, heavy load)
+#   PWM 4200 RPM max reserved by BIOS for thermal emergency
+#
+# Temperature thresholds (with hysteresis to prevent oscillation):
+#   >= 78°C  → high   (255 / ~3700 RPM)
+#   >= 65°C  → mid    (192 / ~2300 RPM)
+#   <= 60°C from high → low (128 / ~1980 RPM)
+#   <= 55°C from mid  → low (128 / ~1980 RPM)
+
+set -euo pipefail
+
+INTERVAL=4
+
+find_hwmon() {
+    local name="$1"
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = "$name" ] && echo "$h" && return 0
+    done
+    return 1
+}
+
+discover_sensors() {
+    CORETEMP=$(find_hwmon coretemp) || { echo "coretemp sensor not found" >&2; return 1; }
+    DELL=$(find_hwmon dell_smm)     || { echo "dell_smm sensor not found" >&2; return 1; }
+    TEMP_CPU_PATH="$CORETEMP/temp1_input"
+    PWM1="$DELL/pwm1"
+    PWM2="$DELL/pwm2"
+}
+
+set_fans() {
+    local level="$1"
+    echo "$level" > "$PWM1"
+    echo "$level" > "$PWM2"
+}
+
+discover_sensors
+
+PREV_LEVEL=128
+set_fans "$PREV_LEVEL"
+
+systemd-notify --ready 2>/dev/null || true
+
+while true; do
+    # Re-discover after suspend/resume if paths disappear
+    if [ ! -f "$TEMP_CPU_PATH" ]; then
+        discover_sensors || { sleep "$INTERVAL"; continue; }
+    fi
+
+    T_CPU=$(( $(cat "$TEMP_CPU_PATH" 2>/dev/null || echo 0) / 1000 ))
+    T_GPU=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null || echo 0)
+    T=$(( T_CPU > T_GPU ? T_CPU : T_GPU ))
+
+    if   [ "$T" -ge 78 ]; then
+        LEVEL=255
+    elif [ "$T" -ge 65 ]; then
+        LEVEL=192
+    elif [ "$T" -le 60 ] && [ "$PREV_LEVEL" = "255" ]; then
+        LEVEL=128
+    elif [ "$T" -le 55 ] && [ "$PREV_LEVEL" = "192" ]; then
+        LEVEL=128
+    else
+        LEVEL=$PREV_LEVEL
+    fi
+
+    if [ "$LEVEL" != "$PREV_LEVEL" ]; then
+        set_fans "$LEVEL"
+        logger -t dell-fan-control "CPU:${T_CPU}C GPU:${T_GPU}C -> PWM:${LEVEL}"
+        PREV_LEVEL=$LEVEL
+    fi
+
+    systemd-notify WATCHDOG=1 2>/dev/null || true
+    sleep "$INTERVAL"
+done

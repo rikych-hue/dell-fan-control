@@ -1,0 +1,24 @@
+[Unit]
+Description=Dell Precision fan control by CPU/GPU temperature
+After=multi-user.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/dell-fan-control
+# Safety: if service stops for any reason, run fans at full speed
+ExecStopPost=/bin/bash -c '\
+    for h in /sys/class/hwmon/hwmon*; do \
+        [ "$(cat $h/name 2>/dev/null)" = "dell_smm" ] && \
+        echo 255 > $h/pwm1 && echo 255 > $h/pwm2; \
+    done'
+Restart=always
+RestartSec=5
+# Kill service if it stops sending watchdog pings (hung script)
+WatchdogSec=30
+# Max 10 log entries per 5-minute window
+LogRateLimitIntervalSec=300
+LogRateLimitBurst=10
+
+[Install]
+WantedBy=multi-user.target
